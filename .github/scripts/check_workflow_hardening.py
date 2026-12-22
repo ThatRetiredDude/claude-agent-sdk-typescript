@@ -16,6 +16,7 @@ WORKFLOW_DIR = pathlib.Path(".github/workflows")
 POLICY_PATH = pathlib.Path(".github/egress-firewall.yaml")
 SIGN_IN_MARKER = "anthropic_federation_rule_id"
 CLAUDE_ACTIONS = ("anthropics/claude-code-action", "anthropics/claude-code-base-action")
+COMMIT_SHA_REF = re.compile(r"^[0-9a-f]{40}\Z")
 HELP = 'See CLAUDE.md, "Security hardening for GitHub Actions".'
 # Claude Code runs auto mode only on claude-opus-4-6 and newer models. On an older model it
 # falls back to its default permission mode, with no safety review.
@@ -92,6 +93,20 @@ def runs_claude_code_action(step: dict) -> bool:
         return True
     action = load_local_action(uses)
     return action is not None and "claude_args" in (action.get("inputs") or {})
+
+
+def unpinned_claude_action_problem(step: dict) -> str | None:
+    """Return a problem message if a published Claude action step is not pinned to a 40-char commit SHA."""
+    uses = str(step.get("uses", "")).strip()
+    if not uses.lower().startswith(CLAUDE_ACTIONS):
+        return None
+    action, sep, ref = uses.partition("@")
+    if not sep or not COMMIT_SHA_REF.fullmatch(ref):
+        return (
+            f"'uses: {uses}' must be pinned to an immutable 40-character lowercase commit SHA "
+            f"(for example, '{action}@<40-char-sha> # v1'), not a mutable branch or tag"
+        )
+    return None
 
 
 def job_calls_claude(job: dict) -> bool:
@@ -266,10 +281,13 @@ def check_job(file_name: str, job_id: str, job: dict, workflow_env: dict) -> lis
     for index, step in enumerate(steps_of(job), start=1):
         if not runs_claude_code_action(step):
             continue
+        step_label = f"step '{step['name']}'" if "name" in step else f"step {index}"
+        pin_problem = unpinned_claude_action_problem(step)
+        if pin_problem:
+            errors.append(f"{where}, {step_label}: {pin_problem}. {HELP}")
         inherited_env = {**workflow_env, **(job.get("env") or {})}
         problem = permission_mode_problem(step, exempt, inherited_env)
         if problem:
-            step_label = f"step '{step['name']}'" if "name" in step else f"step {index}"
             errors.append(f"{where}, {step_label}: {problem}. {HELP}")
     return errors
 
